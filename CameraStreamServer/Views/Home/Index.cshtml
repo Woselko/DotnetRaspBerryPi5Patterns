@@ -5,8 +5,27 @@
 <div class="text-center">
     <h1 class="display-6">Raspberry Pi camera</h1>
     <p class="text-muted mb-3">MJPEG stream from camera 0</p>
-    <img src="@Url.Action("Stream", "Home")"
+    <img id="camera-stream"
+         src="@Url.Action("Stream", "Home")"
          alt="Live camera stream"
          class="img-fluid border bg-dark"
          style="max-height: 80vh;" />
 </div>
+
+@section Scripts {
+<script>
+    (function () {
+        const cam = document.getElementById('camera-stream');
+        if (!cam) return;
+
+        // Force the browser to drop the MJPEG connection on refresh / leave.
+        // Without this, <img> requests often stay open and leak "viewers" on the server.
+        const release = () => {
+            try { cam.removeAttribute('src'); cam.src = ''; } catch { }
+        };
+
+        window.addEventListener('pagehide', release);
+        window.addEventListener('beforeunload', release);
+    })();
+</script>
+}

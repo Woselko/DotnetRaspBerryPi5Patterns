@@ -34,8 +34,11 @@ public class HomeController : Controller
     /// Uses a shared camera process so page refresh does not reopen the device.
     /// </summary>
     [HttpGet]
-    public async Task Stream(CancellationToken cancellationToken)
+    public async Task Stream()
     {
+        // Use RequestAborted explicitly — action CancellationToken can be unreliable for long-lived img streams.
+        var cancellationToken = HttpContext.RequestAborted;
+
         var bufferingFeature = HttpContext.Features.Get<IHttpResponseBodyFeature>();
         bufferingFeature?.DisableBuffering();
 
@@ -43,7 +46,7 @@ public class HomeController : Controller
         Response.ContentType = MjpegHttpWriter.ContentType;
         Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
         Response.Headers.Pragma = "no-cache";
-        Response.Headers.Connection = "keep-alive";
+        Response.Headers.Connection = "close";
 
         try
         {
@@ -51,7 +54,7 @@ public class HomeController : Controller
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _logger.LogInformation("MJPEG client disconnected");
+            _logger.LogDebug("MJPEG client request aborted");
         }
         catch (Exception ex)
         {

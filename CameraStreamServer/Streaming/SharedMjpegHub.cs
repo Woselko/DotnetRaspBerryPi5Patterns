@@ -14,10 +14,14 @@ namespace CameraStreamServer.Streaming;
 public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
 {
     /// <summary>
-    /// How long to keep the camera warm after the last viewer disconnects.
-    /// Covers page refresh / navigation without leaving the device busy forever.
+    /// Keep camera warm briefly after the last viewer disconnects (page refresh).
     /// </summary>
     private static readonly TimeSpan IdleStopDelay = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Drop a viewer if writing a frame blocks too long (dead TCP / zombie img request).
+    /// </summary>
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(3);
 
     private readonly ILogger<SharedMjpegHub> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -50,7 +54,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         await EnsureStartedAsync().ConfigureAwait(false);
 
         var id = Guid.NewGuid();
-        var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(4)
+        var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(2)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true,
@@ -62,13 +66,39 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
             throw new InvalidOperationException("Failed to register MJPEG subscriber.");
         }
 
+        // Unblock ReadAllAsync immediately when the HTTP request is aborted (refresh / leave page).
+        using var abortRegistration = cancellationToken.Register(() => channel.Writer.TryComplete());
+
         _logger.LogInformation("MJPEG viewer connected ({Count} active)", _subscribers.Count);
 
         try
         {
             await foreach (var frame in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                await MjpegHttpWriter.WriteFrameAsync(responseBody, frame, cancellationToken).ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                try
+                {
+                    using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    writeCts.CancelAfter(WriteTimeout);
+                    await MjpegHttpWriter.WriteFrameAsync(responseBody, frame, writeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex) when (
+                    ex is OperationCanceledException
+                        or IOException
+                        or ObjectDisposedException
+                        or InvalidOperationException)
+                {
+                    _logger.LogDebug(ex, "MJPEG viewer {ViewerId} write ended", id);
+                    break;
+                }
             }
         }
         finally
