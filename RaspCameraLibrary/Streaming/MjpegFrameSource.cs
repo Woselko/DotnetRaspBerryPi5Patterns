@@ -63,8 +63,11 @@ public sealed class MjpegFrameSource : IAsyncDisposable
 
         settings.Output ??= CaptureOutput.Stdout.Value;
         settings.Flush ??= true;
+        settings.NoPreview ??= true;
 
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _cts = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : new CancellationTokenSource();
         var startInfo = VideoStream.CaptureStartInfo(settings);
 
         _stream.NewImageReceived += OnFrame;

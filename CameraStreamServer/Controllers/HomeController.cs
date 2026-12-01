@@ -1,9 +1,8 @@
 using System.Diagnostics;
 using CameraStreamServer.Models;
+using CameraStreamServer.Streaming;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
-using RaspCameraLibrary.Settings.Codecs;
-using RaspCameraLibrary.Settings.Enumerations;
 using RaspCameraLibrary.Streaming;
 
 namespace CameraStreamServer.Controllers;
@@ -11,10 +10,12 @@ namespace CameraStreamServer.Controllers;
 public class HomeController : Controller
 {
     private readonly ILogger<HomeController> _logger;
+    private readonly SharedMjpegHub _streamHub;
 
-    public HomeController(ILogger<HomeController> logger)
+    public HomeController(ILogger<HomeController> logger, SharedMjpegHub streamHub)
     {
         _logger = logger;
+        _streamHub = streamHub;
     }
 
     public IActionResult Index() => View();
@@ -30,6 +31,7 @@ public class HomeController : Controller
 
     /// <summary>
     /// MJPEG multipart stream endpoint for &lt;img src="..."&gt; / players.
+    /// Uses a shared camera process so page refresh does not reopen the device.
     /// </summary>
     [HttpGet]
     public async Task Stream(CancellationToken cancellationToken)
@@ -43,40 +45,17 @@ public class HomeController : Controller
         Response.Headers.Pragma = "no-cache";
         Response.Headers.Connection = "keep-alive";
 
-        // Temporary hardcoded profile — advanced configurable endpoint comes later.
-        var settings = new Mjpeg
-        {
-            Camera = 0,
-            Width = 1280,
-            Height = 720,
-            Timeout = 0,
-            Flush = true,
-            HFlip = true,
-            VFlip = true,
-            Framerate = 10,
-            WhiteBalance = WhiteBalance.Incandescent,
-            Output = "/dev/stdout"
-        };
-
-        await using var source = new MjpegFrameSource();
-
         try
         {
-            _logger.LogInformation("Starting MJPEG stream on camera {CameraId}", settings.Camera);
-            await source.StartAsync(settings, cancellationToken);
-            await source.WriteToHttpStreamAsync(Response.Body, cancellationToken);
+            await _streamHub.WriteToHttpAsync(Response.Body, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _logger.LogInformation("MJPEG stream cancelled by client");
+            _logger.LogInformation("MJPEG client disconnected");
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "MJPEG stream failed");
-        }
-        finally
-        {
-            _logger.LogInformation("Stopped MJPEG stream");
         }
     }
 }

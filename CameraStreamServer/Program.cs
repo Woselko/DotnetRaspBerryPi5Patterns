@@ -1,7 +1,11 @@
+using CameraStreamServer.Streaming;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
 builder.Services.AddControllersWithViews();
+builder.Services.AddSingleton<SharedMjpegHub>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedMjpegHub>());
 
 var app = builder.Build();
 

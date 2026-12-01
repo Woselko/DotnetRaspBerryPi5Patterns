@@ -453,4 +453,10 @@ public class VideoSettings : Arguments
     /// </summary>
     [Argument("--codec")]
     public virtual Codec? Codec { get; set; } = null;
+
+    /// <summary>
+    /// Do not show a preview window (important for headless / HTTP streaming).
+    /// </summary>
+    [Argument("--nopreview")]
+    public bool? NoPreview { get; set; } = null;
 }
