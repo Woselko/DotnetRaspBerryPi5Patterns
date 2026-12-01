@@ -7,25 +7,17 @@ using RaspCameraLibrary.Streaming;
 namespace CameraStreamServer.Streaming;
 
 /// <summary>
-/// Keeps a single rpicam-vid process alive while viewers are connected,
-/// with a short idle grace period so page refresh does not reopen the device.
-/// Stops the camera when nobody is watching.
+/// Single shared rpicam-vid process with fan-out to HTTP clients.
+/// A new viewer always replaces previous ones (MJPEG &lt;img&gt; rarely aborts old sockets).
+/// Camera stops shortly after the last viewer is gone.
 /// </summary>
 public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
 {
-    /// <summary>
-    /// Keep camera warm briefly after the last viewer disconnects (page refresh).
-    /// </summary>
     private static readonly TimeSpan IdleStopDelay = TimeSpan.FromSeconds(3);
-
-    /// <summary>
-    /// Drop a viewer if writing a frame blocks too long (dead TCP / zombie img request).
-    /// </summary>
-    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(3);
 
     private readonly ILogger<SharedMjpegHub> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly ConcurrentDictionary<Guid, Channel<byte[]>> _subscribers = new();
+    private readonly ConcurrentDictionary<Guid, Viewer> _viewers = new();
 
     private MjpegFrameSource? _source;
     private CancellationTokenSource? _runCts;
@@ -44,7 +36,19 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         => await DisposeAsync().ConfigureAwait(false);
 
     /// <summary>
-    /// Subscribe current HTTP response to the shared camera stream.
+    /// Explicit hangup from the browser (sendBeacon on page leave).
+    /// </summary>
+    public void HangupAll(string reason = "client hangup")
+    {
+        var kicked = KickAllViewers(reason);
+        if (kicked > 0 || _viewers.IsEmpty)
+        {
+            ScheduleIdleStop();
+        }
+    }
+
+    /// <summary>
+    /// Subscribe current HTTP response. Replaces any previous viewers.
     /// </summary>
     public async Task WriteToHttpAsync(Stream responseBody, CancellationToken cancellationToken)
     {
@@ -53,42 +57,40 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         CancelIdleStop();
         await EnsureStartedAsync().ConfigureAwait(false);
 
-        var id = Guid.NewGuid();
-        var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(2)
-        {
-            FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = false
-        });
+        // MJPEG <img> keeps old sockets alive on refresh — always replace previous viewers.
+        KickAllViewers("replaced by new viewer");
 
-        if (!_subscribers.TryAdd(id, channel))
+        var id = Guid.NewGuid();
+        var viewer = new Viewer();
+        if (!_viewers.TryAdd(id, viewer))
         {
-            throw new InvalidOperationException("Failed to register MJPEG subscriber.");
+            viewer.Dispose();
+            throw new InvalidOperationException("Failed to register MJPEG viewer.");
         }
 
-        // Unblock ReadAllAsync immediately when the HTTP request is aborted (refresh / leave page).
-        using var abortRegistration = cancellationToken.Register(() => channel.Writer.TryComplete());
+        // Kick/add race can briefly schedule idle stop — cancel it once we are registered.
+        CancelIdleStop();
 
-        _logger.LogInformation("MJPEG viewer connected ({Count} active)", _subscribers.Count);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            viewer.KickCts.Token);
+
+        using var abortRegistration = linkedCts.Token.Register(() => viewer.Channel.Writer.TryComplete());
+
+        _logger.LogInformation("MJPEG viewer connected ({Count} active)", _viewers.Count);
 
         try
         {
-            await foreach (var frame in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            await foreach (var frame in viewer.Channel.Reader.ReadAllAsync(linkedCts.Token).ConfigureAwait(false))
             {
-                if (cancellationToken.IsCancellationRequested)
+                if (linkedCts.IsCancellationRequested)
                 {
                     break;
                 }
 
                 try
                 {
-                    using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    writeCts.CancelAfter(WriteTimeout);
-                    await MjpegHttpWriter.WriteFrameAsync(responseBody, frame, writeCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
+                    await MjpegHttpWriter.WriteFrameAsync(responseBody, frame, linkedCts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (
                     ex is OperationCanceledException
@@ -96,22 +98,54 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
                         or ObjectDisposedException
                         or InvalidOperationException)
                 {
-                    _logger.LogDebug(ex, "MJPEG viewer {ViewerId} write ended", id);
                     break;
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+        }
         finally
         {
-            _subscribers.TryRemove(id, out _);
-            channel.Writer.TryComplete();
-            _logger.LogInformation("MJPEG viewer disconnected ({Count} active)", _subscribers.Count);
+            _viewers.TryRemove(id, out _);
+            viewer.Dispose();
+            _logger.LogInformation("MJPEG viewer disconnected ({Count} active)", _viewers.Count);
 
-            if (_subscribers.IsEmpty)
+            if (_viewers.IsEmpty)
             {
                 ScheduleIdleStop();
             }
         }
+    }
+
+    private int KickAllViewers(string reason)
+    {
+        var count = 0;
+        foreach (var pair in _viewers)
+        {
+            if (!_viewers.TryRemove(pair.Key, out var viewer))
+            {
+                continue;
+            }
+
+            try
+            {
+                viewer.KickCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            viewer.Channel.Writer.TryComplete();
+            count++;
+        }
+
+        if (count > 0)
+        {
+            _logger.LogInformation("Kicked {Count} MJPEG viewer(s): {Reason}", count, reason);
+        }
+
+        return count;
     }
 
     private void CancelIdleStop()
@@ -155,7 +189,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
                 return;
             }
 
-            if (!_subscribers.IsEmpty || _disposed)
+            if (!_viewers.IsEmpty || _disposed)
             {
                 return;
             }
@@ -163,7 +197,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (!_subscribers.IsEmpty || _disposed)
+                if (!_viewers.IsEmpty || _disposed)
                 {
                     return;
                 }
@@ -236,9 +270,9 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
 
             await foreach (var frame in _source.ReadFramesAsync(cancellationToken).ConfigureAwait(false))
             {
-                foreach (var subscriber in _subscribers.Values)
+                foreach (var viewer in _viewers.Values)
                 {
-                    subscriber.Writer.TryWrite(frame);
+                    viewer.Channel.Writer.TryWrite(frame);
                 }
             }
         }
@@ -290,12 +324,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
 
         _disposed = true;
         CancelIdleStop();
-
-        foreach (var subscriber in _subscribers.Values)
-        {
-            subscriber.Writer.TryComplete();
-        }
-        _subscribers.Clear();
+        KickAllViewers("app shutdown");
 
         await _gate.WaitAsync().ConfigureAwait(false);
         try
@@ -306,6 +335,25 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         {
             _gate.Release();
             _gate.Dispose();
+        }
+    }
+
+    private sealed class Viewer : IDisposable
+    {
+        public Channel<byte[]> Channel { get; } = System.Threading.Channels.Channel.CreateBounded<byte[]>(
+            new BoundedChannelOptions(2)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false
+            });
+
+        public CancellationTokenSource KickCts { get; } = new();
+
+        public void Dispose()
+        {
+            Channel.Writer.TryComplete();
+            KickCts.Dispose();
         }
     }
 }

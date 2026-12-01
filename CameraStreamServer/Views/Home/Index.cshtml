@@ -1,12 +1,13 @@
 ﻿@{
     ViewData["Title"] = "Live stream";
+    var streamUrl = Url.Action("Stream", "Home");
+    var hangupUrl = Url.Action("Hangup", "Home");
 }
 
 <div class="text-center">
     <h1 class="display-6">Raspberry Pi camera</h1>
     <p class="text-muted mb-3">MJPEG stream from camera 0</p>
     <img id="camera-stream"
-         src="@Url.Action("Stream", "Home")"
          alt="Live camera stream"
          class="img-fluid border bg-dark"
          style="max-height: 80vh;" />
@@ -16,16 +17,30 @@
 <script>
     (function () {
         const cam = document.getElementById('camera-stream');
-        if (!cam) return;
+        const streamUrl = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(streamUrl));
+        const hangupUrl = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(hangupUrl));
+        if (!cam || !streamUrl) return;
 
-        // Force the browser to drop the MJPEG connection on refresh / leave.
-        // Without this, <img> requests often stay open and leak "viewers" on the server.
-        const release = () => {
-            try { cam.removeAttribute('src'); cam.src = ''; } catch { }
+        // Cache-bust so refresh always opens a fresh stream request.
+        cam.src = streamUrl + '?t=' + Date.now();
+
+        const hangup = () => {
+            try {
+                if (navigator.sendBeacon) {
+                    navigator.sendBeacon(hangupUrl);
+                } else {
+                    fetch(hangupUrl, { method: 'POST', keepalive: true }).catch(() => {});
+                }
+            } catch { }
+
+            try {
+                cam.removeAttribute('src');
+                cam.src = '';
+            } catch { }
         };
 
-        window.addEventListener('pagehide', release);
-        window.addEventListener('beforeunload', release);
+        window.addEventListener('pagehide', hangup);
+        window.addEventListener('beforeunload', hangup);
     })();
 </script>
 }

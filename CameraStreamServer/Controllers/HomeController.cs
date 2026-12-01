@@ -30,13 +30,11 @@ public class HomeController : Controller
         });
 
     /// <summary>
-    /// MJPEG multipart stream endpoint for &lt;img src="..."&gt; / players.
-    /// Uses a shared camera process so page refresh does not reopen the device.
+    /// MJPEG multipart stream. New connections replace previous viewers.
     /// </summary>
     [HttpGet]
     public async Task Stream()
     {
-        // Use RequestAborted explicitly — action CancellationToken can be unreliable for long-lived img streams.
         var cancellationToken = HttpContext.RequestAborted;
 
         var bufferingFeature = HttpContext.Features.Get<IHttpResponseBodyFeature>();
@@ -60,5 +58,16 @@ public class HomeController : Controller
         {
             _logger.LogError(ex, "MJPEG stream failed");
         }
+    }
+
+    /// <summary>
+    /// Called via navigator.sendBeacon when leaving the page.
+    /// </summary>
+    [HttpPost]
+    [IgnoreAntiforgeryToken]
+    public IActionResult Hangup()
+    {
+        _streamHub.HangupAll("browser leave/refresh beacon");
+        return Ok();
     }
 }
