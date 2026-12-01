@@ -1,21 +1,13 @@
 using System.Diagnostics;
-using Microsoft.AspNetCore.Mvc;
 using CameraStreamServer.Models;
-using Microsoft.AspNetCore.Mvc;
-using System.Xml.Serialization;
-using System.IO;
 using Microsoft.AspNetCore.Http.Features;
-using System.Buffers;
-using System.Text;
-using System.Diagnostics;
-using RaspCameraLibrary.Settings;
-using RaspCameraLibrary.Settings.Enumerations;
+using Microsoft.AspNetCore.Mvc;
 using RaspCameraLibrary.Settings.Codecs;
-using RaspCameraLibrary.Settings.Types;
-using RaspCameraLibrary;
+using RaspCameraLibrary.Settings.Enumerations;
+using RaspCameraLibrary.Streaming;
 
-[ApiController]
-[Route("[controller]")]
+namespace CameraStreamServer.Controllers;
+
 public class HomeController : Controller
 {
     private readonly ILogger<HomeController> _logger;
@@ -25,25 +17,34 @@ public class HomeController : Controller
         _logger = logger;
     }
 
-    [HttpGet(Name = "GetVideo")]
-    public void Get()
+    public IActionResult Index() => View();
+
+    public IActionResult Privacy() => View();
+
+    [ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
+    public IActionResult Error()
+        => View(new ErrorViewModel
+        {
+            RequestId = Activity.Current?.Id ?? HttpContext.TraceIdentifier
+        });
+
+    /// <summary>
+    /// MJPEG multipart stream endpoint for &lt;img src="..."&gt; / players.
+    /// </summary>
+    [HttpGet]
+    public async Task Stream(CancellationToken cancellationToken)
     {
-        var bufferingFeature =
-            HttpContext.Response.HttpContext.Features.Get<IHttpResponseBodyFeature>();
+        var bufferingFeature = HttpContext.Features.Get<IHttpResponseBodyFeature>();
         bufferingFeature?.DisableBuffering();
 
-        HttpContext.Response.StatusCode = 200;
-        HttpContext.Response.ContentType = "multipart/x-mixed-replace; boundary=--frame";
-        HttpContext.Response.Headers.Add("Connection", "Keep-Alive");
-        HttpContext.Response.Headers.Add("CacheControl", "no-cache");
+        Response.StatusCode = StatusCodes.Status200OK;
+        Response.ContentType = MjpegHttpWriter.ContentType;
+        Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+        Response.Headers.Pragma = "no-cache";
+        Response.Headers.Connection = "keep-alive";
 
-        //List<Camera>? Cameras = RaspCameraLibrary.Video.ListCameras().Result;
-        //var modes = Cameras.FirstOrDefault(c => c.Id == 0).Modes;
-        //var mode = Cameras.FirstOrDefault(c => c.Id == 0).Modes[3];
-
-        var cancellationTokenSource = new CancellationTokenSource();
-
-        VideoSettings Settings = new Mjpeg()
+        // Temporary hardcoded profile — advanced configurable endpoint comes later.
+        var settings = new Mjpeg
         {
             Camera = 0,
             Width = 1280,
@@ -53,61 +54,29 @@ public class HomeController : Controller
             HFlip = true,
             VFlip = true,
             Framerate = 10,
-            //Mode= mode,
             WhiteBalance = WhiteBalance.Incandescent,
             Output = "/dev/stdout"
         };
 
-        ProcessStartInfo captureStartInfo = RaspCameraLibrary.VideoStream.CaptureStartInfo(Settings);
-        var client = new VideoStream();
-        client.NewImageReceived += NewImageReceived;
+        await using var source = new MjpegFrameSource();
 
         try
         {
-            _logger.LogWarning($"Start streaming video");
-            var task = client.StartFrameReaderAsync(captureStartInfo, cancellationTokenSource.Token);
-
-            while (!HttpContext.RequestAborted.IsCancellationRequested) { }
+            _logger.LogInformation("Starting MJPEG stream on camera {CameraId}", settings.Camera);
+            await source.StartAsync(settings, cancellationToken);
+            await source.WriteToHttpStreamAsync(Response.Body, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("MJPEG stream cancelled by client");
         }
         catch (Exception ex)
         {
-            _logger.LogError($"Exception in streaming: {ex}");
+            _logger.LogError(ex, "MJPEG stream failed");
         }
         finally
         {
-            HttpContext.Response.Body.Close();
-            _logger.LogInformation("Stop streaming video");
+            _logger.LogInformation("Stopped MJPEG stream");
         }
-
-        client.NewImageReceived -= NewImageReceived;
-        
-    }
-
-    private byte[] CreateHeader(int length)
-    {
-        string header =
-            $"--frame\r\nContent-Type:image/jpeg\r\nContent-Length:{length}\r\n\r\n";
-        return System.Text.Encoding.ASCII.GetBytes(header);
-    }
-
-    private byte[] CreateFooter()
-    {
-        return System.Text.Encoding.ASCII.GetBytes("\r\n");
-    }
-
-    private async void NewImageReceived(byte[] imageData)
-    {
-        try
-        {
-            await HttpContext.Response.BodyWriter.WriteAsync(CreateHeader(imageData.Length));
-            await HttpContext.Response.BodyWriter.WriteAsync(imageData);
-            await HttpContext.Response.BodyWriter.WriteAsync(CreateFooter());
-        }
-        catch (ObjectDisposedException)
-        {
-            // ignore this as its thrown when the stream is stopped
-        }
-
-        //ArrayPool<byte>.Shared.Return(imageData);
     }
 }

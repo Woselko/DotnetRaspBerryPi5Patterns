@@ -1,8 +1,12 @@
 ﻿@{
-    ViewData["Title"] = "Home Page";
+    ViewData["Title"] = "Live stream";
 }
 
-@* <div class="text-center">
-    <h1 class="display-4">Welcome</h1>
-    <p>Learn about <a href="https://learn.microsoft.com/aspnet/core">building Web apps with ASP.NET Core</a>.</p>
-</div> *@
+<div class="text-center">
+    <h1 class="display-6">Raspberry Pi camera</h1>
+    <p class="text-muted mb-3">MJPEG stream from camera 0</p>
+    <img src="@Url.Action("Stream", "Home")"
+         alt="Live camera stream"
+         class="img-fluid border bg-dark"
+         style="max-height: 80vh;" />
+</div>
