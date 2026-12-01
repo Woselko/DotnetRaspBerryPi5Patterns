@@ -419,7 +419,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
     {
         public Channel<byte[]> Frames { get; } =
             System.Threading.Channels.Channel.CreateBounded<byte[]>(
-                new BoundedChannelOptions(2)
+                new BoundedChannelOptions(8)
                 {
                     FullMode = BoundedChannelFullMode.DropOldest,
                     SingleReader = true,

@@ -1,6 +1,6 @@
+using System.Diagnostics;
 using RaspCameraLibrary.Settings;
 using RaspCameraLibrary.Settings.Types;
-using System.Diagnostics;
 
 namespace RaspCameraLibrary;
 
@@ -14,7 +14,6 @@ public class VideoStream : Hello
     /// </summary>
     protected override CameraTool Tool => CameraTool.Vid;
 
-
     /// <summary>
     /// New frame received event
     /// </summary>
@@ -25,10 +24,7 @@ public class VideoStream : Hello
     /// </summary>
     public event Action<string>? VideoInfoReceived;
 
-    /// <summary>
-    /// New VideoStream instance
-    /// </summary>
-    private static VideoStream Instance { get; } = new VideoStream();
+    private static VideoStream Instance { get; } = new();
 
     /// <summary>
     /// Generate a ProcessStartInfo for rpicam-vid
@@ -41,37 +37,40 @@ public class VideoStream : Hello
     public static new async Task<List<Camera>?> ListCameras() => await Instance.List();
 
     /// <summary>
-    /// Actual process running rpicam-vid
+    /// Process owned by this instance (must not be static — multi-camera would fight over it).
     /// </summary>
-    public static Process? CaptureStreamProcess { get; set; }
+    public Process? CaptureStreamProcess { get; private set; }
 
     /// <summary>
-    /// Start Frame reader
+    /// Start frame reader from rpicam-vid stdout (MJPEG).
     /// </summary>
-    /// <param name="cancellationToken"></param>
-    /// <param name="useShellExecute">Use the Operating System shell to start the process</param>
-    /// <returns></returns>
     public async Task StartFrameReaderAsync(
         ProcessStartInfo processStartInfo,
         CancellationToken cancellationToken = default,
         bool useShellExecute = false)
     {
-        var args = processStartInfo.Arguments;
-        args += " --libav-format mjpeg";
-        processStartInfo.Arguments = args;
-        var process = new Process
+        if (!processStartInfo.Arguments.Contains("--libav-format", StringComparison.Ordinal))
         {
-            StartInfo = processStartInfo,
-        };
+            processStartInfo.Arguments += " --libav-format mjpeg";
+        }
+
+        processStartInfo.RedirectStandardOutput = true;
+        processStartInfo.RedirectStandardError = true;
+        processStartInfo.RedirectStandardInput = true;
+        processStartInfo.UseShellExecute = false;
+        processStartInfo.CreateNoWindow = true;
+
+        var process = new Process { StartInfo = processStartInfo };
         CaptureStreamProcess = process;
         process.ErrorDataReceived += ProcessDataReceived;
         process.Start();
         process.BeginErrorReadLine();
 
-        using (var frameOutputStream = process.StandardOutput.BaseStream)
+        try
         {
-            var buffer = new byte[65536];
-            var imageData = new List<byte>();
+            await using var frameOutputStream = process.StandardOutput.BaseStream;
+            var readBuffer = new byte[64 * 1024];
+            var pending = new List<byte>(readBuffer.Length * 2);
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -80,129 +79,172 @@ public class VideoStream : Hello
                     break;
                 }
 
-                var length = await frameOutputStream.ReadAsync(buffer, 0, buffer.Length);
+                var length = await frameOutputStream
+                    .ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), cancellationToken)
+                    .ConfigureAwait(false);
 
                 if (length == 0)
                 {
                     break;
                 }
 
-                imageData.AddRange(buffer.Take(length));
-                if (imageData.Count > 0)
+                pending.AddRange(readBuffer.AsSpan(0, length));
+                var consumed = EmitCompleteJpegFrames(pending);
+                if (consumed > 0)
                 {
-                    SendExtractedJPEGFrames(imageData.ToArray());
-                    imageData.Clear();
+                    pending.RemoveRange(0, consumed);
+                }
+
+                // Guard against unbounded growth if stream is corrupt.
+                if (pending.Count > 8 * 1024 * 1024)
+                {
+                    pending.Clear();
                 }
             }
-
-            frameOutputStream.Close();
         }
-        process.ErrorDataReceived -= ProcessDataReceived;
-        process.WaitForExit(1000);
-        if (!process.HasExited)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            process.Kill();
+        }
+        finally
+        {
+            process.ErrorDataReceived -= ProcessDataReceived;
+            await StopProcessAsync(process).ConfigureAwait(false);
+
+            if (ReferenceEquals(CaptureStreamProcess, process))
+            {
+                CaptureStreamProcess = null;
+            }
         }
     }
 
     /// <summary>
-    /// Start Frame reader
+    /// Start video process without reading frames.
     /// </summary>
-    /// <param name="cancellationToken"></param>
-    /// <param name="useShellExecute">Use the Operating System shell to start the process</param>
-    /// <returns></returns>
-    public async Task StartVideoStream(
+    public Task StartVideoStream(
         ProcessStartInfo processStartInfo,
         CancellationToken cancellationToken = default,
         bool useShellExecute = false)
     {
-        var args = processStartInfo.Arguments;
-        args += " --libav-format mjpeg";
-        processStartInfo.Arguments = args;
-        CaptureStreamProcess = new Process
+        if (!processStartInfo.Arguments.Contains("--libav-format", StringComparison.Ordinal))
         {
-            StartInfo = processStartInfo,
-        };
-        CaptureStreamProcess.ErrorDataReceived += ProcessDataReceived;
-        CaptureStreamProcess.Start();
-        CaptureStreamProcess.BeginErrorReadLine();
+            processStartInfo.Arguments += " --libav-format mjpeg";
+        }
+
+        processStartInfo.RedirectStandardOutput = true;
+        processStartInfo.RedirectStandardError = true;
+        processStartInfo.RedirectStandardInput = true;
+        processStartInfo.UseShellExecute = false;
+        processStartInfo.CreateNoWindow = true;
+
+        var process = new Process { StartInfo = processStartInfo };
+        CaptureStreamProcess = process;
+        process.ErrorDataReceived += ProcessDataReceived;
+        process.Start();
+        process.BeginErrorReadLine();
+        return Task.CompletedTask;
     }
 
-    public async Task StopVideoStream()
+    public Task StopVideoStream() => StopProcessAsync(CaptureStreamProcess);
+
+    private static async Task StopProcessAsync(Process? process)
     {
-        if (CaptureStreamProcess != null && !CaptureStreamProcess.HasExited)
+        if (process is null)
         {
-            CaptureStreamProcess.Kill();
+            return;
+        }
+
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (Exception)
+        {
         }
     }
 
     private void ProcessDataReceived(object sender, DataReceivedEventArgs e)
     {
-        Console.WriteLine(e.Data);
+        if (string.IsNullOrWhiteSpace(e.Data))
+        {
+            return;
+        }
+
+        // Avoid Console spam for every FPS line — it blocks and makes multi-cam choppy.
+        VideoInfoReceived?.Invoke(e.Data);
+    }
+
+    /// <summary>
+    /// Emit complete JPEG frames and return how many leading bytes can be discarded.
+    /// Incomplete trailing bytes stay in <paramref name="buffer"/>.
+    /// </summary>
+    private int EmitCompleteJpegFrames(List<byte> buffer)
+    {
+        if (buffer.Count < 4)
+        {
+            return 0;
+        }
+
+        var data = buffer;
+        var frameStart = -1;
+        var consumed = 0;
+
+        for (var i = 0; i < data.Count - 1; i++)
+        {
+            if (data[i] == 0xFF && data[i + 1] == 0xD8)
+            {
+                frameStart = i;
+            }
+            else if (frameStart >= 0 && data[i] == 0xFF && data[i + 1] == 0xD9)
+            {
+                var length = i - frameStart + 2;
+                var frame = new byte[length];
+                data.CopyTo(frameStart, frame, 0, length);
+                NewImageReceived?.Invoke(frame);
+                consumed = i + 2;
+                frameStart = -1;
+                i++; // skip EOI second byte
+            }
+        }
+
+        return consumed;
     }
 
     public void SendExtractedJPEGFrames(byte[] videoBytes)
     {
-        int frameStartIndex = -1;
-        for (int i = 0; i < videoBytes.Length - 1; i++)
-        {
-            if (videoBytes[i] == 0xFF && videoBytes[i + 1] == 0xD8)
-            {
-                if (frameStartIndex != -1)
-                {
-                    //if frame started, add it to list
-                    byte[] frame = new byte[i - frameStartIndex];
-                    Array.Copy(videoBytes, frameStartIndex, frame, 0, i - frameStartIndex);
-                    this.NewImageReceived?.Invoke(frame);
-                }
-                // start new frame
-                frameStartIndex = i;
-            }
-            else if (videoBytes[i] == 0xFF && videoBytes[i + 1] == 0xD9)
-            {
-                // end of frame found
-                if (frameStartIndex != -1)
-                {
-                    byte[] frame = new byte[i - frameStartIndex + 2];
-                    Array.Copy(videoBytes, frameStartIndex, frame, 0, i - frameStartIndex + 2);
-                    this.NewImageReceived?.Invoke(frame);
-                    frameStartIndex = -1;
-                }
-            }
-        }
+        var buffer = new List<byte>(videoBytes);
+        EmitCompleteJpegFrames(buffer);
     }
 
     public List<byte[]> ExtractJPEGFrames(byte[] videoBytes)
     {
-        List<byte[]> frames = new List<byte[]>();
-        int frameStartIndex = -1;
-        for (int i = 0; i < videoBytes.Length - 1; i++)
+        var frames = new List<byte[]>();
+        var data = videoBytes;
+        var frameStart = -1;
+
+        for (var i = 0; i < data.Length - 1; i++)
         {
-            if (videoBytes[i] == 0xFF && videoBytes[i + 1] == 0xD8)
+            if (data[i] == 0xFF && data[i + 1] == 0xD8)
             {
-                if (frameStartIndex != -1)
-                {
-                    //if frame started, add it to list
-                    byte[] frame = new byte[i - frameStartIndex];
-                    Array.Copy(videoBytes, frameStartIndex, frame, 0, i - frameStartIndex);
-                    frames.Add(frame);
-                }
-                // start new frame
-                frameStartIndex = i;
+                frameStart = i;
             }
-            else if (videoBytes[i] == 0xFF && videoBytes[i + 1] == 0xD9)
+            else if (frameStart >= 0 && data[i] == 0xFF && data[i + 1] == 0xD9)
             {
-                // end of frame found
-                if (frameStartIndex != -1)
-                {
-                    byte[] frame = new byte[i - frameStartIndex + 2];
-                    Array.Copy(videoBytes, frameStartIndex, frame, 0, i - frameStartIndex + 2);
-                    frames.Add(frame);
-                    frameStartIndex = -1;
-                }
+                var length = i - frameStart + 2;
+                var frame = new byte[length];
+                Array.Copy(data, frameStart, frame, 0, length);
+                frames.Add(frame);
+                frameStart = -1;
+                i++;
             }
         }
+
         return frames;
     }
-
 }

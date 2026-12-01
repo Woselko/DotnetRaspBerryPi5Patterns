@@ -12,10 +12,10 @@ public sealed class MjpegFrameSource : IAsyncDisposable
 {
     private readonly VideoStream _stream = new();
     private readonly Channel<byte[]> _frames = Channel.CreateBounded<byte[]>(
-        new BoundedChannelOptions(8)
+        new BoundedChannelOptions(16)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = false,
+            SingleReader = true,
             SingleWriter = true
         });
 
@@ -114,6 +114,7 @@ public sealed class MjpegFrameSource : IAsyncDisposable
 
         try
         {
+            // Kill only this instance's rpicam-vid process.
             await _stream.StopVideoStream().ConfigureAwait(false);
         }
         catch
@@ -128,6 +129,9 @@ public sealed class MjpegFrameSource : IAsyncDisposable
                 await _readerTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
+            {
+            }
+            catch (Exception)
             {
             }
         }
