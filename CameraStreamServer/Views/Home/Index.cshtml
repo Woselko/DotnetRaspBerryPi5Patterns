@@ -6,7 +6,7 @@
 
 <div class="text-center">
     <h1 class="display-6">Raspberry Pi camera</h1>
-    <p class="text-muted mb-3">MJPEG stream from camera 0</p>
+    <p class="text-muted mb-3">Single camera (id 0) quick view</p>
 
     <div class="mb-3">
         <button id="stream-toggle"
@@ -48,9 +48,9 @@
         const hangup = () => {
             try {
                 if (navigator.sendBeacon) {
-                    navigator.sendBeacon(hangupUrl);
+                    navigator.sendBeacon(hangupUrl + '?camera=0');
                 } else {
-                    fetch(hangupUrl, { method: 'POST', keepalive: true }).catch(() => {});
+                    fetch(hangupUrl + '?camera=0', { method: 'POST', keepalive: true }).catch(() => {});
                 }
             } catch { }
 
@@ -61,7 +61,17 @@
         };
 
         const start = () => {
-            cam.src = streamUrl + '?t=' + Date.now();
+            const qs = new URLSearchParams({
+                camera: '0',
+                width: '1280',
+                height: '720',
+                fps: '10',
+                hflip: 'true',
+                vflip: 'true',
+                wb: 'incandescent',
+                t: String(Date.now())
+            });
+            cam.src = streamUrl + '?' + qs.toString();
             setUi(true);
         };
 
@@ -75,12 +85,8 @@
             else start();
         });
 
-        window.addEventListener('pagehide', () => {
-            if (running) hangup();
-        });
-        window.addEventListener('beforeunload', () => {
-            if (running) hangup();
-        });
+        window.addEventListener('pagehide', () => { if (running) hangup(); });
+        window.addEventListener('beforeunload', () => { if (running) hangup(); });
 
         setUi(false);
     })();

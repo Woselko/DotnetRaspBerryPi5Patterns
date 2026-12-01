@@ -1,0 +1,294 @@
+@{
+    ViewData["Title"] = "Multi camera";
+    var streamUrl = Url.Action("Stream", "Home");
+    var hangupUrl = Url.Action("Hangup", "Home");
+    var apiCamerasUrl = Url.Action("ApiCameras", "Home");
+}
+
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <div>
+        <h1 class="display-6 mb-1">Multi camera</h1>
+        <p class="text-muted mb-0">Detect cameras, set params per device, toggle / restart independently.</p>
+    </div>
+    <button id="btn-refresh-cameras" type="button" class="btn btn-outline-primary">
+        Refresh detection
+    </button>
+</div>
+
+<div id="cameras-loading" class="alert alert-secondary">Detecting connected cameras…</div>
+<div id="cameras-error" class="alert alert-danger d-none"></div>
+<div id="cameras-empty" class="alert alert-warning d-none">No cameras detected.</div>
+<div id="cameras-grid" class="row g-3"></div>
+
+@section Scripts {
+<script>
+    (function () {
+        const streamUrl = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(streamUrl));
+        const hangupUrl = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(hangupUrl));
+        const apiCamerasUrl = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(apiCamerasUrl));
+
+        const loadingEl = document.getElementById('cameras-loading');
+        const errorEl = document.getElementById('cameras-error');
+        const emptyEl = document.getElementById('cameras-empty');
+        const gridEl = document.getElementById('cameras-grid');
+        const refreshBtn = document.getElementById('btn-refresh-cameras');
+
+        const panels = new Map();
+
+        const wbOptions = [
+            'auto', 'incandescent', 'tungsten', 'fluorescent',
+            'indoor', 'daylight', 'cloudy', 'custom'
+        ];
+
+        const hangupCamera = (cameraId) => {
+            const url = hangupUrl + '?camera=' + encodeURIComponent(cameraId);
+            try {
+                if (navigator.sendBeacon) navigator.sendBeacon(url);
+                else fetch(url, { method: 'POST', keepalive: true }).catch(() => {});
+            } catch { }
+        };
+
+        const hangupAllActive = () => {
+            for (const [cameraId, panel] of panels.entries()) {
+                if (panel.running) {
+                    hangupCamera(cameraId);
+                    panel.img.removeAttribute('src');
+                    panel.img.src = '';
+                    panel.running = false;
+                    syncPanelUi(panel);
+                }
+            }
+        };
+
+        const buildStreamQuery = (panel) => {
+            const qs = new URLSearchParams({
+                camera: String(panel.cameraId),
+                width: String(panel.widthInput.value || 1280),
+                height: String(panel.heightInput.value || 720),
+                fps: String(panel.fpsInput.value || 10),
+                hflip: panel.hflipInput.checked ? 'true' : 'false',
+                vflip: panel.vflipInput.checked ? 'true' : 'false',
+                wb: panel.wbInput.value || 'incandescent',
+                t: String(Date.now())
+            });
+            return qs.toString();
+        };
+
+        const snapshotParams = (panel) => ({
+            width: panel.widthInput.value,
+            height: panel.heightInput.value,
+            fps: panel.fpsInput.value,
+            hflip: panel.hflipInput.checked,
+            vflip: panel.vflipInput.checked,
+            wb: panel.wbInput.value
+        });
+
+        const paramsChanged = (panel) => {
+            if (!panel.appliedParams) return false;
+            const now = snapshotParams(panel);
+            return JSON.stringify(now) !== JSON.stringify(panel.appliedParams);
+        };
+
+        const syncPanelUi = (panel) => {
+            const dirty = panel.running && paramsChanged(panel);
+            panel.toggleBtn.classList.toggle('btn-success', !panel.running);
+            panel.toggleBtn.classList.toggle('btn-danger', panel.running);
+            panel.toggleBtn.textContent = panel.running ? 'Stop' : 'Start';
+            panel.toggleBtn.setAttribute('aria-pressed', panel.running ? 'true' : 'false');
+            panel.restartBtn.disabled = !dirty;
+            panel.restartBtn.classList.toggle('d-none', !panel.running);
+            panel.statusEl.textContent = panel.running
+                ? (dirty ? 'Running — params changed, click Restart' : 'Running')
+                : 'Stopped';
+            panel.statusEl.className = 'form-text ' + (dirty ? 'text-warning' : (panel.running ? 'text-success' : 'text-muted'));
+        };
+
+        const startPanel = (panel) => {
+            panel.appliedParams = snapshotParams(panel);
+            panel.img.src = streamUrl + '?' + buildStreamQuery(panel);
+            panel.running = true;
+            syncPanelUi(panel);
+        };
+
+        const stopPanel = (panel) => {
+            hangupCamera(panel.cameraId);
+            panel.img.removeAttribute('src');
+            panel.img.src = '';
+            panel.running = false;
+            panel.appliedParams = null;
+            syncPanelUi(panel);
+        };
+
+        const restartPanel = (panel) => {
+            hangupCamera(panel.cameraId);
+            panel.img.removeAttribute('src');
+            panel.img.src = '';
+            // Small delay so server can release/restart cleanly with new params.
+            setTimeout(() => startPanel(panel), 150);
+        };
+
+        const onParamChange = (panel) => syncPanelUi(panel);
+
+        const createPanel = (camera) => {
+            const col = document.createElement('div');
+            col.className = 'col-12 col-lg-6';
+
+            const modes = Array.isArray(camera.modes) ? camera.modes : [];
+            const defaultWidth = camera.width || (modes[0] && modes[0].width) || 1280;
+            const defaultHeight = camera.height || (modes[0] && modes[0].height) || 720;
+
+            col.innerHTML = `
+                <div class="card h-100 shadow-sm">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <div>
+                            <strong>Camera ${camera.id}</strong>
+                            <div class="small text-muted">${camera.name || ''}</div>
+                        </div>
+                        <span class="badge text-bg-secondary">${camera.path || ''}</span>
+                    </div>
+                    <div class="card-body">
+                        <div class="row g-2 mb-3">
+                            <div class="col-4">
+                                <label class="form-label mb-1">Width</label>
+                                <input type="number" class="form-control form-control-sm js-width" min="16" value="${defaultWidth}">
+                            </div>
+                            <div class="col-4">
+                                <label class="form-label mb-1">Height</label>
+                                <input type="number" class="form-control form-control-sm js-height" min="16" value="${defaultHeight}">
+                            </div>
+                            <div class="col-4">
+                                <label class="form-label mb-1">FPS</label>
+                                <input type="number" class="form-control form-control-sm js-fps" min="1" max="60" value="10">
+                            </div>
+                            <div class="col-6">
+                                <label class="form-label mb-1">White balance</label>
+                                <select class="form-select form-select-sm js-wb"></select>
+                            </div>
+                            <div class="col-3 d-flex align-items-end">
+                                <div class="form-check">
+                                    <input class="form-check-input js-hflip" type="checkbox" checked id="hflip-${camera.id}">
+                                    <label class="form-check-label" for="hflip-${camera.id}">HFlip</label>
+                                </div>
+                            </div>
+                            <div class="col-3 d-flex align-items-end">
+                                <div class="form-check">
+                                    <input class="form-check-input js-vflip" type="checkbox" checked id="vflip-${camera.id}">
+                                    <label class="form-check-label" for="vflip-${camera.id}">VFlip</label>
+                                </div>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label mb-1">Mode preset</label>
+                                <select class="form-select form-select-sm js-mode">
+                                    <option value="">Custom / keep current</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="d-flex gap-2 mb-2">
+                            <button type="button" class="btn btn-success js-toggle">Start</button>
+                            <button type="button" class="btn btn-warning js-restart d-none" disabled>Restart</button>
+                        </div>
+                        <div class="form-text js-status text-muted">Stopped</div>
+                        <img alt="Camera ${camera.id}" class="img-fluid border bg-dark mt-2 js-img"
+                             style="width:100%; max-height:360px; object-fit:contain; background:#111; min-height:180px;">
+                    </div>
+                </div>`;
+
+            gridEl.appendChild(col);
+
+            const wbInput = col.querySelector('.js-wb');
+            wbOptions.forEach(v => {
+                const opt = document.createElement('option');
+                opt.value = v;
+                opt.textContent = v;
+                if (v === 'incandescent') opt.selected = true;
+                wbInput.appendChild(opt);
+            });
+
+            const modeInput = col.querySelector('.js-mode');
+            modes.forEach((m, idx) => {
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                opt.textContent = `${m.width}x${m.height}` + (m.fps ? ` @@ ${m.fps}fps` : '') + (m.name ? ` (${m.name})` : '');
+                modeInput.appendChild(opt);
+            });
+
+            const panel = {
+                cameraId: camera.id,
+                running: false,
+                appliedParams: null,
+                widthInput: col.querySelector('.js-width'),
+                heightInput: col.querySelector('.js-height'),
+                fpsInput: col.querySelector('.js-fps'),
+                hflipInput: col.querySelector('.js-hflip'),
+                vflipInput: col.querySelector('.js-vflip'),
+                wbInput,
+                modeInput,
+                toggleBtn: col.querySelector('.js-toggle'),
+                restartBtn: col.querySelector('.js-restart'),
+                statusEl: col.querySelector('.js-status'),
+                img: col.querySelector('.js-img')
+            };
+
+            modeInput.addEventListener('change', () => {
+                if (modeInput.value === '') return;
+                const m = modes[Number(modeInput.value)];
+                if (!m) return;
+                if (m.width) panel.widthInput.value = m.width;
+                if (m.height) panel.heightInput.value = m.height;
+                if (m.fps) panel.fpsInput.value = Math.max(1, Math.round(m.fps));
+                onParamChange(panel);
+            });
+
+            [panel.widthInput, panel.heightInput, panel.fpsInput, panel.wbInput]
+                .forEach(el => el.addEventListener('change', () => onParamChange(panel)));
+            [panel.hflipInput, panel.vflipInput]
+                .forEach(el => el.addEventListener('change', () => onParamChange(panel)));
+
+            panel.toggleBtn.addEventListener('click', () => {
+                if (panel.running) stopPanel(panel);
+                else startPanel(panel);
+            });
+            panel.restartBtn.addEventListener('click', () => restartPanel(panel));
+
+            panels.set(camera.id, panel);
+            syncPanelUi(panel);
+        };
+
+        const renderCameras = (cameras) => {
+            hangupAllActive();
+            panels.clear();
+            gridEl.innerHTML = '';
+            emptyEl.classList.toggle('d-none', cameras.length > 0);
+            cameras.forEach(createPanel);
+        };
+
+        const loadCameras = async () => {
+            loadingEl.classList.remove('d-none');
+            errorEl.classList.add('d-none');
+            emptyEl.classList.add('d-none');
+            try {
+                const res = await fetch(apiCamerasUrl, { cache: 'no-store' });
+                if (!res.ok) {
+                    const body = await res.json().catch(() => ({}));
+                    throw new Error(body.error || ('HTTP ' + res.status));
+                }
+                const cameras = await res.json();
+                renderCameras(Array.isArray(cameras) ? cameras : []);
+            } catch (err) {
+                errorEl.textContent = 'Camera detection failed: ' + (err && err.message ? err.message : err);
+                errorEl.classList.remove('d-none');
+                gridEl.innerHTML = '';
+                panels.clear();
+            } finally {
+                loadingEl.classList.add('d-none');
+            }
+        };
+
+        refreshBtn.addEventListener('click', loadCameras);
+        window.addEventListener('pagehide', hangupAllActive);
+        window.addEventListener('beforeunload', hangupAllActive);
+
+        loadCameras();
+    })();
+</script>
+}
