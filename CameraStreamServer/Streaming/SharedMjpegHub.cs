@@ -7,17 +7,25 @@ using RaspCameraLibrary.Streaming;
 namespace CameraStreamServer.Streaming;
 
 /// <summary>
-/// Keeps a single rpicam-vid process alive and fans frames out to HTTP clients.
-/// Prevents "Device or resource busy" when the browser refreshes the page.
+/// Keeps a single rpicam-vid process alive while viewers are connected,
+/// with a short idle grace period so page refresh does not reopen the device.
+/// Stops the camera when nobody is watching.
 /// </summary>
 public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
 {
+    /// <summary>
+    /// How long to keep the camera warm after the last viewer disconnects.
+    /// Covers page refresh / navigation without leaving the device busy forever.
+    /// </summary>
+    private static readonly TimeSpan IdleStopDelay = TimeSpan.FromSeconds(3);
+
     private readonly ILogger<SharedMjpegHub> _logger;
-    private readonly SemaphoreSlim _startLock = new(1, 1);
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<Guid, Channel<byte[]>> _subscribers = new();
 
     private MjpegFrameSource? _source;
     private CancellationTokenSource? _runCts;
+    private CancellationTokenSource? _idleCts;
     private Task? _broadcastTask;
     private bool _disposed;
 
@@ -37,6 +45,8 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
     public async Task WriteToHttpAsync(Stream responseBody, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        CancelIdleStop();
         await EnsureStartedAsync().ConfigureAwait(false);
 
         var id = Guid.NewGuid();
@@ -52,7 +62,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
             throw new InvalidOperationException("Failed to register MJPEG subscriber.");
         }
 
-        _logger.LogDebug("MJPEG subscriber {SubscriberId} connected ({Count} total)", id, _subscribers.Count);
+        _logger.LogInformation("MJPEG viewer connected ({Count} active)", _subscribers.Count);
 
         try
         {
@@ -65,8 +75,79 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         {
             _subscribers.TryRemove(id, out _);
             channel.Writer.TryComplete();
-            _logger.LogDebug("MJPEG subscriber {SubscriberId} disconnected ({Count} remaining)", id, _subscribers.Count);
+            _logger.LogInformation("MJPEG viewer disconnected ({Count} active)", _subscribers.Count);
+
+            if (_subscribers.IsEmpty)
+            {
+                ScheduleIdleStop();
+            }
         }
+    }
+
+    private void CancelIdleStop()
+    {
+        var idle = Interlocked.Exchange(ref _idleCts, null);
+        if (idle is null)
+        {
+            return;
+        }
+
+        try
+        {
+            idle.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        idle.Dispose();
+    }
+
+    private void ScheduleIdleStop()
+    {
+        CancelIdleStop();
+
+        var idleCts = new CancellationTokenSource();
+        if (Interlocked.CompareExchange(ref _idleCts, idleCts, null) is not null)
+        {
+            idleCts.Dispose();
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(IdleStopDelay, idleCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (!_subscribers.IsEmpty || _disposed)
+            {
+                return;
+            }
+
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!_subscribers.IsEmpty || _disposed)
+                {
+                    return;
+                }
+
+                _logger.LogInformation(
+                    "No MJPEG viewers for {IdleSeconds}s — stopping camera",
+                    IdleStopDelay.TotalSeconds);
+                await StopInternalAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }, CancellationToken.None);
     }
 
     private async Task EnsureStartedAsync()
@@ -76,7 +157,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
             return;
         }
 
-        await _startLock.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (_source is { IsRunning: true })
@@ -105,13 +186,12 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
             _source = new MjpegFrameSource();
 
             _logger.LogInformation("Starting shared MJPEG capture on camera {CameraId}", settings.Camera);
-            // Do NOT link to HTTP request tokens — camera must survive page refreshes.
             await _source.StartAsync(settings, CancellationToken.None).ConfigureAwait(false);
             _broadcastTask = Task.Run(() => BroadcastLoopAsync(_runCts.Token), CancellationToken.None);
         }
         finally
         {
-            _startLock.Release();
+            _gate.Release();
         }
     }
 
@@ -163,6 +243,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         {
             await _source.DisposeAsync().ConfigureAwait(false);
             _source = null;
+            _logger.LogInformation("Shared MJPEG camera process stopped");
         }
 
         _runCts?.Dispose();
@@ -178,6 +259,7 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         }
 
         _disposed = true;
+        CancelIdleStop();
 
         foreach (var subscriber in _subscribers.Values)
         {
@@ -185,15 +267,15 @@ public sealed class SharedMjpegHub : IHostedService, IAsyncDisposable
         }
         _subscribers.Clear();
 
-        await _startLock.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             await StopInternalAsync().ConfigureAwait(false);
         }
         finally
         {
-            _startLock.Release();
-            _startLock.Dispose();
+            _gate.Release();
+            _gate.Dispose();
         }
     }
 }
